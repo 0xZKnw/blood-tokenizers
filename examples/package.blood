@@ -1,0 +1,9 @@
+Package {
+    name: "tokenizers_example"
+    version: "0.1.0"
+    src: "."
+    entry: "example.main"
+    deps: [
+        Dep { name: "tokenizers" }
+    ]
+}

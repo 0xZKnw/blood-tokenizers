@@ -1,0 +1,24 @@
+hello world
+hello  world
+Hello, world!
+the quick brown fox
+'hello' isn't 't'
+we're we've we'll we'd I'm
+123 456.78 1,000
+a  b   c
+hello 
+hello   
+hello, 世界! 😀
+café naïve
+emoji 😀😀 ok
+tab	separated
+Ω≈ç√∫˜µ≤≥÷
+مرحبا بالعالم
+á é
+hello <|end|> world
+<|end|>
+a<|pad|>b<|sep|>c<|end|><|pad|>
+<|sep|>hello<|end|>
+<|end|>!
+<|end|>x<|end|>!
+123123 ! !! 123!

@@ -1,0 +1,4 @@
+# Golden inputs intentionally include trailing spaces and tabs. Keep fixture bytes intact.
+tokenizers/fixtures/** -text
+tokenizers/fixtures/*_golden.txt -whitespace
+tokenizers/fixtures/unsupported/malformed.json -whitespace

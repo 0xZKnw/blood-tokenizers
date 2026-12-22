@@ -1,0 +1,19 @@
+Hello, world!
+hello world
+Bonjour, monde !
+Bonjour
+graceful graceful
+graceful, hello world!
+Les élèves étudient l'histoire de France.
+Ça va très bien, merci !
+123 12345 0 12 1234 007
+I'm we're we've we'll we'd I'm 'S 'T 'RE 'VE 'M 'LL 'D 's 't 're 've 'm 'll 'd
+'sX 'SX 'reX 'REX 'llX 'LLX 'ſX x'ſ x'ſy 'l 'L
+a1b2c3 (hello) [world] {test} <tag>
+chat: <|im_start|>user Bonjour<|im_end|><|im_start|>assistant Salut !<|im_end|>
+<|sep|>graceful<|im_start|>hello<|im_end|>
+café naïve — 世界 😀
+tabs	and  spaces 
+  leading
+punctuation: !!! ??? ...,,, ;:()[]{}<>/\|~`@#$%^&*-_=+
+numbers 3.14159 -42 +7 1,000 50%
