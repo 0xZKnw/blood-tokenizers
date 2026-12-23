@@ -3,8 +3,9 @@
 A reusable, offline tokenizer package for Blood 0.0.19. It loads a strict, clearly
 bounded subset of Hugging Face `tokenizer.json` BPE models (GPT-2-style byte-level
 BPE and character-level BPE), encodes UTF-8 text to `u32` ids, and decodes ids back
-to text. Anything outside the supported subset is rejected with an explicit error
-instead of being silently approximated.
+to text, including incremental UTF-8 detokenization for streamed output. Anything
+outside the supported subset is rejected with an explicit error instead of being
+silently approximated.
 
 The repository is a Blood workspace:
 
@@ -21,7 +22,7 @@ Requirements: Blood 0.0.19 (`~/.blood/bin/blood`, or override `BLOOD=...`).
 
 ```sh
 make check       # blood check tokenizers examples
-make test        # blood test tokenizers --release (22 tests)
+make test        # blood test tokenizers --release (26 tests)
 make test-debug  # same tests without --release
 make lint        # blood lint tokenizers examples
 make demo        # build examples/ and run it on tokenizers/fixtures/synthetic_gpt2.json
@@ -56,6 +57,12 @@ pub fn Tokenizer.token_to_id(t: Tokenizer, token: str) -> Option<u32>
 pub fn Tokenizer.id_to_token(t: Tokenizer, id: u32) -> Option<str>
 pub fn Tokenizer.is_special(t: Tokenizer, id: u32) -> bool
 pub fn Tokenizer.merge_rank(t: Tokenizer, left: str, right: str) -> Option<u64>
+
+// Incremental UTF-8 detokenization for streamed output:
+pub struct Decoder
+pub fn Decoder.new() -> Decoder
+pub fn Decoder.push(mut d: Decoder, t: Tokenizer, id: u32) -> str fails { Error }
+pub fn Decoder.finish(mut d: Decoder) -> str
 ```
 
 Usage from another package (add `Dep { name: "tokenizers" }` to its `deps`):
@@ -214,12 +221,49 @@ This keeps encoding and decoding unambiguous.
   their own UTF-8 bytes). Bytes accumulate across tokens, so one UTF-8 scalar may
   span several tokens. Accumulated bytes are validated as UTF-8 whenever a
   non-skipped added token interrupts the run and at the end; invalid UTF-8 fails
-  with `Error` (no replacement characters are substituted). Skipped special tokens
-  do not break the byte run.
+  with `Error` (no replacement characters are substituted by `decode`/`decode_with`).
+  Skipped special tokens do not break the byte run. Use `Decoder` for streamed
+  output with replacement characters.
 - With **no decoder** (character-level models), model token strings and added-token
   contents are concatenated in order.
 - Any id that is neither an added-token id nor a vocabulary id fails with
   `Error { message: "unknown token id ..." }`.
+
+### Incremental decoding (streamed output)
+
+`Decoder` is a reusable incremental UTF-8 detokenizer. It retains only an
+unfinished trailing UTF-8 prefix (at most 3 bytes) between calls; it never stores
+the tokenizer, token history or previously emitted text.
+
+```blood
+let d = tokenizers.Decoder.new()
+let out = ""
+for id in ids {
+    out.push(d.push(tok, id)?)
+}
+out.push(d.finish())
+```
+
+- `Decoder.new()` creates an empty decoder. `decoder.push(tokenizer, id)` resolves
+  one token id with the same rules as `decode` (added tokens literally, model tokens
+  through the byte mapping), returns only newly completed UTF-8 text, and preserves
+  an unfinished byte prefix for the next call. Complete scalars are emitted
+  immediately; a token may emit nothing until later tokens complete its bytes.
+- `decode`/`decode_with` reject invalid UTF-8; `Decoder` instead replaces invalid
+  sequences with `U+FFFD` using the standard maximal-subpart rule (one replacement
+  per ill-formed subsequence, matching `std.text.from_utf8_lossy`). An incomplete
+  trailing prefix is kept until more bytes arrive or `finish` is called, so a
+  multibyte scalar split across tokens is never replaced prematurely.
+- Added tokens are emitted literally and interrupt the pending byte run: any
+  unfinished prefix is flushed as `U+FFFD` before the added token's content, so
+  bytes on opposite sides of an added token never combine.
+- Unknown ids fail with `Error { message: "unknown token id ..." }` and leave the
+  decoder state unchanged.
+- `decoder.finish()` flushes an unfinished trailing prefix as one `U+FFFD` (or
+  returns `""` if none), then resets the decoder for reuse on a new stream.
+- For valid token streams (including added tokens), concatenating every `push`
+  result and `finish()` equals `tokenizer.decode(ids)`. The decoder shares token
+  resolution and `scalar_byte` mapping with `decode_with`.
 
 ### Explicitly unsupported (rejected by `parse` or `encode`)
 
@@ -248,8 +292,9 @@ This keeps encoding and decoding unambiguous.
 - Tokenizer files that are malformed JSON, have duplicate keys, non-integer or
   out-of-range ids, conflicting added-token ids/contents, or unknown configuration
   fields.
-- Token offsets, type ids, attention masks, truncation, padding, streaming,
-  `tokenizer_config.json`, `special_tokens_map.json`, and downloading models.
+- Token offsets, type ids, attention masks, truncation, padding, incremental
+  *encoding*, `tokenizer_config.json`, `special_tokens_map.json`, and downloading
+  models. (Incremental *decoding* is available through `Decoder`.)
 
 Consequences for common models: GPT-2-style `tokenizer.json` files with a
 `ByteLevel` pre-tokenizer fit, and LFM3-style files using
@@ -282,7 +327,7 @@ vocabulary fit. Files that use a different `Split` regex, an NFC normalizer, or
 
 ## Tests and fixtures
 
-`make test` runs 22 release-mode tests in `tokenizers/tokenizers_tests.blood`:
+`make test` runs 26 release-mode tests in `tokenizers/tokenizers_tests.blood`:
 
 - Golden id files and decode round-trips for:
   - `synthetic_gpt2.json` — 24 curated lines, plus an 80-line deterministic
@@ -306,6 +351,12 @@ vocabulary fit. Files that use a different `Split` regex, an NFC normalizer, or
   Unicode round-trips (NUL, controls, ZWJ emoji, flags), invalid-UTF-8 and
   unknown-id decode errors, character-level `unk` handling, and encodings without
   `unk_token` failing instead of dropping text.
+- Incremental `Decoder` behavior: multibyte emoji bytes split across pushes with
+  only complete text emitted, `finish` flushing unfinished prefixes as `U+FFFD`
+  and resetting for reuse, added tokens interrupting byte runs and staying literal,
+  invalid-UTF-8 replacement matching `std.text.from_utf8_lossy`, unknown ids
+  leaving state unchanged, and streamed output matching full `decode` on valid
+  GPT-2, character-level and LFM3 fixtures.
 - 71 `tokenizers/fixtures/unsupported/*.json` cases, each asserted to fail with the
   expected error substring: normalizers, truncation, padding, unsupported
   pre-tokenizers and Sequence variants (wrong regex, behavior, invert, stage count,

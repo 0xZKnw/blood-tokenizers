@@ -70,6 +70,16 @@ priv fn decode_error(t: Tokenizer, ids: [u32]) -> str {
     }
 }
 
+priv fn stream_decode(t: Tokenizer, ids: [u32]) -> str fails { Error } {
+    let d = Decoder.new()
+    let out = ""
+    for id in ids {
+        out.push(d.push(t, id)?)
+    }
+    out.push(d.finish())
+    out
+}
+
 priv fn pieces_joined(s: str) -> str {
     let out = ""
     let i: u64 = 0
@@ -400,6 +410,156 @@ test "decode rejects unknown ids and invalid UTF-8 byte runs" {
             Error { message } => message,
         }
         assert skipped.contains("unknown token id 4000000001")
+    }
+}
+
+// --- Incremental decoding ------------------------------------------------
+
+test "incremental decoder emits split UTF-8 and matches full decode" {
+    provide { std.sys.Host } {
+        let t = tokenizers.parse(load_fixture("synthetic_gpt2.json")?)?
+        let partial_emoji = must_id(t, "ĠðŁ")?
+        let d = Decoder.new()
+        // The token holds a space plus the first two bytes of 😀.
+        assert d.push(t, partial_emoji)? == " "
+        assert d.push(t, 0x98u32)? == ""
+        assert d.push(t, 0x80u32)? == "😀"
+        assert d.finish() == ""
+
+        // Raw byte tokens can split one scalar across four push calls.
+        let e = Decoder.new()
+        assert e.push(t, 0xf0u32)? == ""
+        assert e.push(t, 0x9fu32)? == ""
+        assert e.push(t, 0x98u32)? == ""
+        assert e.push(t, 0x80u32)? == "😀"
+        assert e.finish() == ""
+
+        let samples: [str] = ["Hello, 世界! 😀", "café naïve", "Привет, мир!", "a\u{00a0}b\u{3000}c"]
+        for s in samples {
+            let ids = t.encode(s)?
+            assert stream_decode(t, ids)? == t.decode(ids)?
+        }
+
+        let chars = tokenizers.parse(load_fixture("synthetic_chars.json")?)?
+        let cids = chars.encode("hello é😀")?
+        assert stream_decode(chars, cids)? == chars.decode(cids)?
+
+        let lfm = tokenizers.parse(load_fixture("synthetic_lfm3.json")?)?
+        let chat = "<|im_start|>user\nBonjour 😀<|im_end|>"
+        let lids = lfm.encode(chat)?
+        assert stream_decode(lfm, lids)? == lfm.decode(lids)?
+    }
+}
+
+test "incremental decoder finish flushes unfinished bytes as U+FFFD and resets" {
+    provide { std.sys.Host } {
+        let t = tokenizers.parse(load_fixture("synthetic_gpt2.json")?)?
+        let d = Decoder.new()
+        assert d.push(t, 0xe2u32)? == ""
+        assert d.push(t, 0x82u32)? == ""
+        assert d.finish() == "\u{fffd}"
+        assert d.finish() == ""
+
+        // Reset means the old E2 82 cannot combine with this 9F into U+20AC.
+        assert d.push(t, 0x9fu32)? == "\u{fffd}"
+        assert d.finish() == ""
+        assert d.push(t, 0xc3u32)? == ""
+        assert d.push(t, 0xa9u32)? == "é"
+        assert d.finish() == ""
+
+        // A complete scalar followed by a trailing incomplete prefix flushes only it.
+        let e = Decoder.new()
+        assert e.push(t, 0xe2u32)? == ""
+        assert e.push(t, 0x82u32)? == ""
+        assert e.push(t, 0xacu32)? == "€"
+        assert e.push(t, 0xf0u32)? == ""
+        assert e.finish() == "\u{fffd}"
+        assert e.finish() == ""
+    }
+}
+
+test "incremental decoder keeps added tokens literal and flushes at their boundary" {
+    provide { std.sys.Host } {
+        let t = tokenizers.parse(load_fixture("synthetic_gpt2.json")?)?
+        let end_id = must_id(t, "<|end|>")?
+        let sep_id = end_id + 2
+        let hello = must_id(t, "hello")?
+        let space = must_id(t, "Ġ")?
+
+        let d = Decoder.new()
+        assert d.push(t, hello)? == "hello"
+        assert d.push(t, end_id)? == "<|end|>"
+        assert d.push(t, sep_id)? == "<|sep|>"
+        assert d.finish() == ""
+
+        // An added token ends the byte run, replacing an unfinished prefix first.
+        let e = Decoder.new()
+        assert e.push(t, 0xc3u32)? == ""
+        assert e.push(t, end_id)? == "\u{fffd}<|end|>"
+        assert e.push(t, 0xa9u32)? == "\u{fffd}"
+        assert e.finish() == ""
+
+        // Complete scalar bytes before an added token still emit normally.
+        let f = Decoder.new()
+        assert f.push(t, 0xc3u32)? == ""
+        assert f.push(t, 0xa9u32)? == "é"
+        assert f.push(t, sep_id)? == "<|sep|>"
+        assert f.push(t, space)? == " "
+        assert f.push(t, end_id)? == "<|end|>"
+        assert f.finish() == ""
+
+        let mixed = [hello, space, end_id, sep_id, 0xc3u32, 0xa9u32]
+        assert stream_decode(t, mixed)? == t.decode(mixed)?
+    }
+}
+
+test "incremental decoder replaces invalid UTF-8 consistently and rejects unknown ids" {
+    provide { std.sys.Host } {
+        let t = tokenizers.parse(load_fixture("synthetic_gpt2.json")?)?
+        let r = "\u{fffd}"
+        assert stream_decode(t, [0x80u32])? == r
+        assert stream_decode(t, [0xffu32])? == r
+        assert stream_decode(t, [0xc0u32, 0xafu32])? == "$r$r"
+        assert stream_decode(t, [0xe0u32, 0x80u32, 0x80u32])? == "$r$r$r"
+        assert stream_decode(t, [0xedu32, 0xa0u32, 0x80u32])? == "$r$r$r"
+        assert stream_decode(t, [0xf4u32, 0x90u32, 0x80u32, 0x80u32])? == "$r$r$r$r"
+
+        // E2 82 is a valid prefix; a bad continuation replaces it once, then emits A.
+        let d = Decoder.new()
+        assert d.push(t, 0xe2u32)? == ""
+        assert d.push(t, 0x82u32)? == ""
+        assert d.push(t, 0x41u32)? == "${r}A"
+        assert d.finish() == ""
+
+        // Incomplete at finish is one replacement.
+        let e = Decoder.new()
+        assert e.push(t, 0xf0u32)? == ""
+        assert e.push(t, 0x9fu32)? == ""
+        assert e.push(t, 0x98u32)? == ""
+        assert e.finish() == r
+        assert e.finish() == ""
+
+        // Mixed valid/invalid stream matches the standard lossy conversion.
+        let f = Decoder.new()
+        let out = ""
+        for id in [0x61u32, 0xf0u32, 0x9fu32, 0x98u32, 0xffu32, 0x62u32] {
+            out.push(f.push(t, id)?)
+        }
+        out.push(f.finish())
+        assert out == std.text.from_utf8_lossy(b"a\xf0\x9f\x98\xffb")
+
+        // Unknown ids fail and leave pending bytes untouched.
+        let g = Decoder.new()
+        assert g.push(t, 0xc3u32)? == ""
+        let msg = try {
+            let _ = g.push(t, 4000000000u32)?
+            "(pushed ok)"
+        } catch {
+            Error { message } => message,
+        }
+        assert msg.contains("unknown token id 4000000000")
+        assert g.push(t, 0xa9u32)? == "é"
+        assert g.finish() == ""
     }
 }
 

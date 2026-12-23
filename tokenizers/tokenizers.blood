@@ -388,9 +388,44 @@ priv fn bpe_piece(t: Tokenizer, piece: str, mut out: Vec<u32>) fails { Error } {
 
 // --- Decoding -------------------------------------------------------------
 
+priv struct TokenPiece {
+    text: str,
+    added: bool,
+}
+
+// Resolve an id the way both full and incremental decoding see it: added tokens
+// first, then model vocabulary entries.
+priv fn resolve_piece(t: Tokenizer, id: u32) -> TokenPiece fails { Error } {
+    match t.added_by_id.lookup(id) {
+        .Some(content) => TokenPiece { text: content, added: true },
+        .None => match t.id_to_token.lookup(id) {
+            .Some(text) => TokenPiece { text: text, added: false },
+            .None => fail Error { message: "unknown token id $id" },
+        },
+    }
+}
+
+// Append a resolved token's raw UTF-8 bytes. Byte-level model tokens map their
+// scalar symbols through the inverse byte table; literal characters outside that
+// table (and all added tokens) contribute their own UTF-8 bytes.
+priv fn append_piece_bytes(t: Tokenizer, piece: TokenPiece, mut out: std.bytes.Bytes) {
+    if t.byte_level && !piece.added {
+        for c in piece.text.chars() {
+            let cp: u32 = c
+            match scalar_byte(cp) {
+                .Some(b) => out.push_byte(b),
+                .None => out.push_str(std.text.from_scalar(cp)),
+            }
+        }
+    } else {
+        out.push_str(piece.text)
+    }
+}
+
 /// Decode token ids back to text. Added tokens (including special ones) are emitted
 /// literally, so `decode(encode(text)) == text` for supported inputs. Use
-/// [[Tokenizer.decode_with]] to drop special tokens.
+/// [[Tokenizer.decode_with]] to drop special tokens and [[Decoder]] to decode
+/// streamed ids incrementally with U+FFFD replacement for invalid UTF-8.
 pub fn Tokenizer.decode(t: Tokenizer, ids: [u32]) -> str fails { Error } {
     t.decode_with(ids, DecodeOptions { skip_special: false })?
 }
@@ -399,7 +434,8 @@ pub fn Tokenizer.decode(t: Tokenizer, ids: [u32]) -> str fails { Error } {
 ///
 /// With a ByteLevel model, byte-level tokens are accumulated as bytes and validated
 /// as UTF-8 whenever an added token interrupts the byte run and at the end. Invalid
-/// UTF-8 or an unknown id fails with [[Error]].
+/// UTF-8 or an unknown id fails with [[Error]]. For incremental replacement-based
+/// decoding, use [[Decoder]].
 pub fn Tokenizer.decode_with(t: Tokenizer, ids: [u32], options: DecodeOptions) -> str fails { Error } {
     let result: str = ""
     let pending = std.bytes.Bytes.new()
@@ -407,33 +443,14 @@ pub fn Tokenizer.decode_with(t: Tokenizer, ids: [u32], options: DecodeOptions) -
         if options.skip_special && t.special_ids.contains(id) {
             continue
         }
-        let added = t.added_by_id.lookup(id)
-        match added {
-            .Some(content) => {
-                if t.byte_level {
-                    flush_pending(mut pending, mut result)?
-                }
-                result.push(content)
+        let piece = resolve_piece(t, id)?
+        if t.byte_level {
+            if piece.added {
+                flush_pending(mut pending, mut result)?
             }
-            .None => {
-                let token = t.id_to_token.lookup(id)
-                match token {
-                    .Some(text) => {
-                        if t.byte_level {
-                            for c in text.chars() {
-                                let cp: u32 = c
-                                match scalar_byte(cp) {
-                                    .Some(b) => pending.push_byte(b),
-                                    .None => pending.push_str(std.text.from_scalar(cp)),
-                                }
-                            }
-                        } else {
-                            result.push(text)
-                        }
-                    }
-                    .None => fail Error { message: "unknown token id $id" },
-                }
-            }
+            append_piece_bytes(t, piece, mut pending)
+        } else {
+            result.push(piece.text)
         }
     }
     if t.byte_level {
@@ -451,4 +468,148 @@ priv fn flush_pending(mut pending: std.bytes.Bytes, mut result: str) fails { Err
     }
     result.push(piece)
     pending.clear()
+}
+
+// --- Incremental decoding -------------------------------------------------
+
+const REPLACEMENT: str = "\u{fffd}"
+
+/// Reusable incremental UTF-8 detokenizer for streamed output. It stores only an
+/// unfinished UTF-8 prefix (at most 3 bytes), never the tokenizer or token history.
+/// Build one with [[Decoder.new]].
+pub struct Decoder {
+    priv pending: std.bytes.Bytes,
+}
+
+/// Create an empty incremental decoder.
+pub fn Decoder.new() -> Decoder {
+    Decoder { pending: std.bytes.Bytes.new() }
+}
+
+/// Decode one token id and return only the newly completed text.
+///
+/// Added tokens are emitted literally and interrupt the pending byte run: an
+/// unfinished UTF-8 prefix is replaced with U+FFFD first. Complete UTF-8 scalars are
+/// emitted immediately; an incomplete valid trailing prefix is retained for the next
+/// call. Invalid UTF-8 is replaced with U+FFFD using the standard maximal-subpart
+/// rule (one replacement per ill-formed subsequence, matching
+/// `std.text.from_utf8_lossy`). Unknown ids fail with [[Error]] and leave the
+/// decoder state unchanged.
+pub fn Decoder.push(mut d: Decoder, t: Tokenizer, id: u32) -> str fails { Error } {
+    let piece = resolve_piece(t, id)?
+    let out: str = ""
+    if piece.added {
+        flush_unfinished(mut d.pending, mut out)
+    }
+    append_piece_bytes(t, piece, mut d.pending)
+    drain_utf8(mut d.pending, mut out)
+    out
+}
+
+/// Flush an unfinished trailing UTF-8 prefix with one U+FFFD if present, then reset
+/// the decoder so it can be reused for another stream.
+pub fn Decoder.finish(mut d: Decoder) -> str {
+    let out: str = ""
+    flush_unfinished(mut d.pending, mut out)
+    d.pending.clear()
+    out
+}
+
+priv fn flush_unfinished(mut pending: std.bytes.Bytes, mut out: str) {
+    if pending.is_empty() { return }
+    out.push(REPLACEMENT)
+    pending.clear()
+}
+
+// UTF-8 sequence length for a lead byte, or 0 when the byte cannot lead a scalar.
+priv fn utf8_seq_len(b: u8) -> u64 {
+    if b < 0x80u8 {
+        1
+    } else if b >= 0xc2u8 && b <= 0xdfu8 {
+        2
+    } else if b >= 0xe0u8 && b <= 0xefu8 {
+        3
+    } else if b >= 0xf0u8 && b <= 0xf4u8 {
+        4
+    } else {
+        0
+    }
+}
+
+// Validate a continuation byte at 1-based offset `idx` for lead byte `lead`.
+priv fn utf8_cont_ok(lead: u8, idx: u64, b: u8) -> bool {
+    if idx == 1 {
+        if lead == 0xe0u8 { return b >= 0xa0u8 && b <= 0xbfu8 }
+        if lead == 0xedu8 { return b >= 0x80u8 && b <= 0x9fu8 }
+        if lead == 0xf0u8 { return b >= 0x90u8 && b <= 0xbfu8 }
+        if lead == 0xf4u8 { return b >= 0x80u8 && b <= 0x8fu8 }
+    }
+    b >= 0x80u8 && b <= 0xbfu8
+}
+
+// Decode an already validated UTF-8 scalar of `len` bytes at `at`.
+priv fn utf8_scalar(data: [u8], at: u64, len: u64) -> u32 {
+    let b0 = data[at].to_u32()
+    if len == 1 { return b0 }
+    let b1 = data[at + 1].to_u32()
+    if len == 2 { return ((b0 & 0x1fu32) << 6) | (b1 & 0x3fu32) }
+    let b2 = data[at + 2].to_u32()
+    if len == 3 {
+        return ((b0 & 0x0fu32) << 12) | ((b1 & 0x3fu32) << 6) | (b2 & 0x3fu32)
+    }
+    let b3 = data[at + 3].to_u32()
+    ((b0 & 0x07u32) << 18) | ((b1 & 0x3fu32) << 12) | ((b2 & 0x3fu32) << 6) | (b3 & 0x3fu32)
+}
+
+// Emit every complete scalar from `pending`, replacing ill-formed maximal subparts
+// with U+FFFD. A valid-but-incomplete trailing prefix stays in `pending` for the
+// next call. Consumes only the prefix that has been decided, so buffered history
+// never grows beyond an unfinished scalar.
+priv fn drain_utf8(mut pending: std.bytes.Bytes, mut out: str) {
+    let data = pending.view_of()
+    let n = data.len()
+    let at: u64 = 0
+    let incomplete = false
+    while at < n {
+        let b0 = data[at]
+        if b0 < 0x80u8 {
+            out.push(std.text.from_scalar(b0.to_u32()))
+            at += 1
+            continue
+        }
+        let len = utf8_seq_len(b0)
+        if len == 0 {
+            out.push(REPLACEMENT)
+            at += 1
+            continue
+        }
+        let idx: u64 = 1
+        let bad = false
+        while idx < len {
+            if at + idx >= n {
+                incomplete = true
+                break
+            }
+            if !utf8_cont_ok(b0, idx, data[at + idx]) {
+                bad = true
+                break
+            }
+            idx += 1
+        }
+        if incomplete { break }
+        if bad {
+            // One U+FFFD covers the valid lead plus continuation prefix that came
+            // before the offending byte; that byte is reprocessed as a new lead.
+            out.push(REPLACEMENT)
+            at += idx
+            continue
+        }
+        out.push(std.text.from_scalar(utf8_scalar(data, at, len)))
+        at += len
+    }
+    if incomplete {
+        if at > 0 { pending.consume(at) }
+    } else {
+        pending.clear()
+    }
 }
